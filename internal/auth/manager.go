@@ -2,15 +2,17 @@ package auth
 
 import (
 	"encoding/json"
-	"path/filepath"
+	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	secretKey      = "Tencent-Cloud.coding-copilot.new.accessToken"
 	cacheTTL       = 5 * time.Minute
+	noAuthCacheTTL = time.Minute
+	autoReadRetry  = time.Minute
 	refreshMargin  = 24 * time.Hour
 	profileMargin  = 48 * time.Hour
 	profileRetry   = 12 * time.Hour
@@ -28,38 +30,21 @@ var productNames = []string{
 	"Qoder",
 }
 
-type hostCandidate struct {
-	label          string
-	dbPath         string
-	localStatePath string
-}
-
-func hostCandidates() []hostCandidate {
-	appData := AppDataDir()
-	out := make([]hostCandidate, 0, len(productNames))
-	for _, name := range productNames {
-		out = append(out, hostCandidate{
-			label:          name,
-			dbPath:         filepath.Join(appData, name, "User", "globalStorage", "state.vscdb"),
-			localStatePath: filepath.Join(appData, name, "Local State"),
-		})
-	}
-	return out
-}
-
 // Manager 实现持久化缓存 → 自动读取 → 手动 Token 的三级回退。
 type Manager struct {
-	mu              sync.Mutex
-	cache           *AuthInfo
-	cacheAt         time.Time
-	store           TokenStore
-	autoReadBlocked bool
-	lastAutoNote    string
-	profileRefreshAt time.Time
+	mu                sync.Mutex
+	cache             *AuthInfo
+	cacheAt           time.Time
+	store             TokenStore
+	sources           []autoSource
+	autoReadBlocked   bool
+	autoReadBlockedAt time.Time
+	lastAutoNote      string
+	profileRefreshAt  time.Time
 }
 
 func NewManager(store TokenStore) *Manager {
-	return &Manager{store: store}
+	return &Manager{store: store, sources: defaultAutoSources()}
 }
 
 // Invalidate 清空鉴权缓存。allowCredentialRetry=true 时解除自动读取封锁。
@@ -70,6 +55,7 @@ func (m *Manager) Invalidate(allowCredentialRetry bool) {
 	m.cacheAt = time.Time{}
 	if allowCredentialRetry {
 		m.autoReadBlocked = false
+		m.autoReadBlockedAt = time.Time{}
 		m.lastAutoNote = ""
 	}
 	if m.store != nil {
@@ -82,6 +68,7 @@ func (m *Manager) ResetAutoReadBlock() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.autoReadBlocked = false
+	m.autoReadBlockedAt = time.Time{}
 	m.lastAutoNote = ""
 }
 
@@ -102,12 +89,23 @@ func profileStale(p Profile, now time.Time) bool {
 	return time.Duration(p.AvatarExpiresAt-now.UnixMilli())*time.Millisecond < profileMargin
 }
 
+// autoReadAllowed 控制自动读取的节流：读取失败后短暂封锁，登录态变化后可在下一轮自动恢复。
+func (m *Manager) autoReadAllowed(now time.Time) bool {
+	if !m.autoReadBlocked {
+		return true
+	}
+	if m.autoReadBlockedAt.IsZero() {
+		return false
+	}
+	return now.Sub(m.autoReadBlockedAt) >= autoReadRetry
+}
+
 func (m *Manager) refreshProfileLocked(state *AuthInfo, now time.Time) {
-	if m.autoReadBlocked || now.Sub(m.profileRefreshAt) < profileRetry {
+	if !m.autoReadAllowed(now) || now.Sub(m.profileRefreshAt) < profileRetry {
 		return
 	}
 	m.profileRefreshAt = now
-	auto, note := m.readAutoTokenLocked()
+	auto, note := m.readAutoTokenLocked(now)
 	if auto == nil || auto.Profile.AvatarURL == "" {
 		if note != "" {
 			m.lastAutoNote = note
@@ -117,7 +115,7 @@ func (m *Manager) refreshProfileLocked(state *AuthInfo, now time.Time) {
 	state.Profile = auto.Profile
 	if m.store != nil && state.Token != "" {
 		_ = m.store.Set(&CachedToken{
-			Token: state.Token, ExpiresAt: state.ExpiresAt, Profile: state.Profile,
+			Token: state.Token, ExpiresAt: state.ExpiresAt, Profile: state.Profile, Source: state.Source,
 		})
 	}
 }
@@ -128,17 +126,24 @@ func (m *Manager) Current(manualToken string) (*AuthInfo, error) {
 	defer m.mu.Unlock()
 	now := time.Now()
 
-	if m.cache != nil && now.Sub(m.cacheAt) < cacheTTL {
-		if !avatarUsable(m.cache.Profile, now) || profileStale(m.cache.Profile, now) {
-			m.refreshProfileLocked(m.cache, now)
+	if m.cache != nil {
+		ttl := cacheTTL
+		if m.cache.Mode == ModeNone {
+			ttl = noAuthCacheTTL
 		}
-		copy := *m.cache
-		return &copy, nil
+		if now.Sub(m.cacheAt) < ttl {
+			if m.cache.Mode != ModeNone && (!avatarUsable(m.cache.Profile, now) || profileStale(m.cache.Profile, now)) {
+				m.refreshProfileLocked(m.cache, now)
+			}
+			copy := *m.cache
+			return &copy, nil
+		}
 	}
 
 	manualToken = strings.TrimSpace(manualToken)
 
 	// 1. 持久化缓存
+	var cachedFallback *AuthInfo
 	if m.store != nil {
 		cached, err := m.store.Get()
 		if err == nil && cached != nil && cached.Token != "" {
@@ -146,53 +151,76 @@ func (m *Manager) Current(manualToken string) (*AuthInfo, error) {
 			if expiresAt == 0 {
 				expiresAt = JWTExpiry(cached.Token)
 			}
-			if expiresAt == 0 || expiresAt > now.UnixMilli()+refreshMargin.Milliseconds() {
+			if expiresAt == 0 || expiresAt > now.UnixMilli() {
 				profile := cached.Profile
 				if profile.Nickname == "" {
 					profile.Nickname = JWTNickname(cached.Token)
 				}
-				m.cache = &AuthInfo{
+				cachedInfo := &AuthInfo{
 					Mode: ModeTokenAuto, Token: cached.Token,
-					ExpiresAt: expiresAt, Profile: profile,
+					ExpiresAt: expiresAt, Profile: profile, Source: cached.Source,
 				}
-				if !avatarUsable(profile, now) {
-					m.refreshProfileLocked(m.cache, now)
+				if expiresAt == 0 || expiresAt > now.UnixMilli()+refreshMargin.Milliseconds() {
+					m.cache = cachedInfo
+					m.cacheAt = now
+					if !avatarUsable(profile, now) {
+						m.refreshProfileLocked(m.cache, now)
+					}
+					copy := *m.cache
+					return &copy, nil
 				}
-				m.cacheAt = now
-				copy := *m.cache
-				return &copy, nil
+				// 临近过期：先保留作为自动刷新失败时的降级凭据。
+				cachedFallback = cachedInfo
 			}
 		}
 	}
 
-	// 2. 自动读取
-	if !m.autoReadBlocked {
-		auto, note := m.readAutoTokenLocked()
+	// 2. 自动读取（VS Code / CodeBuddy CN / WorkBuddy 统一来源）
+	if m.autoReadAllowed(now) {
+		auto, note := m.readAutoTokenLocked(now)
 		if auto != nil && auto.Token != "" {
-			expiresAt := JWTExpiry(auto.Token)
+			expiresAt := auto.ExpiresAt
+			if expiresAt == 0 {
+				expiresAt = JWTExpiry(auto.Token)
+			}
 			if expiresAt == 0 || expiresAt > now.UnixMilli() {
 				profile := auto.Profile
 				if profile.Nickname == "" {
 					profile.Nickname = JWTNickname(auto.Token)
 				}
 				if m.store != nil {
-					_ = m.store.Set(&CachedToken{Token: auto.Token, ExpiresAt: expiresAt, Profile: profile})
+					_ = m.store.Set(&CachedToken{
+						Token: auto.Token, ExpiresAt: expiresAt, Profile: profile, Source: auto.Source,
+					})
 				}
 				m.cache = &AuthInfo{
 					Mode: ModeTokenAuto, Token: auto.Token,
-					ExpiresAt: expiresAt, Profile: profile,
+					ExpiresAt: expiresAt, Profile: profile, Source: auto.Source,
 				}
 				m.cacheAt = now
+				m.lastAutoNote = ""
 				copy := *m.cache
 				return &copy, nil
 			}
 			m.lastAutoNote = "auto token expired"
 		} else {
-			m.lastAutoNote = note
-		}
-		if auto == nil || auto.Token == "" {
+			if note != "" {
+				m.lastAutoNote = note
+			}
 			m.autoReadBlocked = true
+			m.autoReadBlockedAt = now
 		}
+	}
+
+	// 2.1 自动刷新失败时的降级：仍使用未过期的持久化缓存凭据。
+	if cachedFallback != nil {
+		m.cache = cachedFallback
+		m.cacheAt = now
+		if !avatarUsable(cachedFallback.Profile, now) {
+			m.refreshProfileLocked(m.cache, now)
+		}
+		copy := *m.cache
+		return &copy, nil
 	}
 
 	// 3. 手动 Token
@@ -216,44 +244,57 @@ func (m *Manager) Current(manualToken string) (*AuthInfo, error) {
 	return &copy, nil
 }
 
-// readAutoTokenLocked 遍历所有宿主，读取并解密 CodeBuddy 会话明文。
-func (m *Manager) readAutoTokenLocked() (*AuthInfo, string) {
-	sawDB := false
+// readAutoTokenLocked 遍历统一鉴权来源，返回第一个未过期的会话。
+func (m *Manager) readAutoTokenLocked(now time.Time) (*sourceSession, string) {
 	lastError := ""
-	for _, host := range hostCandidates() {
-		enc, ok := readEncryptedSecret(host.dbPath)
-		if !ok || len(enc) == 0 {
+	expiredNote := ""
+	for _, src := range m.sources {
+		if src.Read == nil {
 			continue
 		}
-		sawDB = true
-		key, err := ReadWindowsKey(host.localStatePath)
+		sess, err := src.Read()
 		if err != nil {
-			lastError = err.Error()
+			if errors.Is(err, errSourceNotFound) {
+				continue
+			}
+			slog.Warn("auth source failed", "source", src.Name, "error", err)
+			if lastError == "" {
+				lastError = src.Name + "：" + err.Error()
+			}
 			continue
 		}
-		plain, err := DecryptV10GCM(enc, key)
-		if err != nil {
-			lastError = "failed to decrypt CodeBuddy session"
+		if sess == nil || strings.TrimSpace(sess.Token) == "" {
 			continue
 		}
-		token := ExtractAccessToken(plain)
-		if token != "" {
-			return &AuthInfo{Mode: ModeTokenAuto, Token: token, Profile: ExtractProfile(plain)}, ""
+		expiresAt := sess.ExpiresAt
+		if expiresAt == 0 {
+			expiresAt = JWTExpiry(sess.Token)
 		}
-		lastError = "accessToken not found in session"
+		if expiresAt != 0 && expiresAt <= now.UnixMilli() {
+			expiredNote = src.Name + " 登录态已过期，请重新登录后再试"
+			continue
+		}
+		sess.ExpiresAt = expiresAt
+		if sess.Profile.Nickname == "" {
+			sess.Profile.Nickname = JWTNickname(sess.Token)
+		}
+		if sess.Source == "" {
+			sess.Source = src.Name
+		}
+		return sess, ""
 	}
-	if !sawDB {
-		return nil, "no CodeBuddy session found"
+	if expiredNote != "" {
+		return nil, expiredNote
 	}
-	if lastError == "" {
-		lastError = "failed to read CodeBuddy session"
+	if lastError != "" {
+		return nil, "自动读取登录态失败：" + lastError
 	}
-	return nil, lastError
+	return nil, "未检测到 WorkBuddy / CodeBuddy CN / VS Code 登录态，请先登录任一客户端或手动粘贴 Token"
 }
 
-func readEncryptedSecret(dbPath string) ([]byte, bool) {
+func readEncryptedSecret(dbPath, keyPattern string) ([]byte, bool) {
 	raw, ok := ReadValueByKeyMatch(dbPath, func(key string) bool {
-		return strings.Contains(key, secretKey)
+		return strings.Contains(key, keyPattern)
 	})
 	if !ok || strings.TrimSpace(raw) == "" {
 		return nil, false

@@ -14,11 +14,11 @@ import (
 
 // Orchestrator 负责定时刷新、并发锁、通知与快照分发。
 type Orchestrator struct {
-	settings  *SettingsStore
-	manager   *auth.Manager
-	client    *api.Client
-	buddy     *service.BuddyService
-	tray      *tray.Tray
+	settings *SettingsStore
+	manager  *auth.Manager
+	client   *api.Client
+	buddy    *service.BuddyService
+	tray     *tray.Tray
 
 	mu       sync.RWMutex
 	snapshot UsageSnapshot
@@ -29,7 +29,7 @@ type Orchestrator struct {
 	wg       sync.WaitGroup
 
 	// 由 Wails App 注入
-	emit    func(UsageSnapshot)
+	emit     func(UsageSnapshot)
 	showCard func()
 }
 
@@ -120,10 +120,27 @@ func (o *Orchestrator) Refresh() {
 	if err != nil {
 		slog.Warn("auth failed", "error", err)
 	}
-	slog.Info("auth resolved", "mode", func() string { if authInfo != nil { return string(authInfo.Mode) }; return "nil" }(), "hasToken", authInfo != nil && authInfo.Token != "")
+	slog.Info("auth resolved",
+		"mode", func() string {
+			if authInfo != nil {
+				return string(authInfo.Mode)
+			}
+			return "nil"
+		}(),
+		"source", func() string {
+			if authInfo != nil {
+				return authInfo.Source
+			}
+			return ""
+		}(),
+		"hasToken", authInfo != nil && authInfo.Token != "")
 	if authInfo == nil || authInfo.Mode == auth.ModeNone {
 		slog.Warn("no credentials, showing warning icon")
-		snap := newErrorSnapshot("未找到登录凭据，请在托盘菜单选择修复")
+		msg := "未找到登录凭据，请先登录 WorkBuddy / CodeBuddy CN / VS Code，或在托盘菜单选择修复"
+		if authInfo != nil && authInfo.Note != "" {
+			msg = authInfo.Note
+		}
+		snap := newErrorSnapshot(msg)
 		o.SetSnapshot(snap)
 		if o.tray != nil {
 			_ = o.tray.SetIcon("!", tray.IconWarning)
@@ -169,7 +186,7 @@ func (o *Orchestrator) Refresh() {
 		note = describeAuthError(err)
 		if isAuthErr(err) {
 			o.manager.Invalidate(true)
-			o.SetSnapshot(newErrorSnapshot("登录已过期，请重新读取或粘贴 Token"))
+			o.SetSnapshot(newErrorSnapshot("登录已过期，请重新登录 WorkBuddy / CodeBuddy CN / VS Code 后重试，或手动粘贴 Token"))
 			if o.tray != nil {
 				_ = o.tray.SetIcon("!", tray.IconWarning)
 			}
@@ -216,7 +233,7 @@ func contains(s, sub string) bool {
 func (o *Orchestrator) notifyResults(snap UsageSnapshot) {
 	if snap.Checkin.State == "claimed" && snap.Checkin.FreshlyClaimed {
 		if snap.Checkin.Credit > 0 {
-			o.tray.ShowBalloon("CodeBuddy Usage", "每日签到完成，+" + formatNum(snap.Checkin.Credit) + " 积分")
+			o.tray.ShowBalloon("CodeBuddy Usage", "每日签到完成，+"+formatNum(snap.Checkin.Credit)+" 积分")
 		} else {
 			o.tray.ShowBalloon("CodeBuddy Usage", "每日签到完成")
 		}
@@ -230,7 +247,7 @@ func (o *Orchestrator) notifyResults(snap UsageSnapshot) {
 			o.tray.ShowBalloon("CodeBuddy Usage", msg)
 		}
 		if b.FreshlyDeparted {
-			o.tray.ShowBalloon("CodeBuddy Usage", "喵喵已出发，约 " + formatNum(b.DurationHours) + " 小时")
+			o.tray.ShowBalloon("CodeBuddy Usage", "喵喵已出发，约 "+formatNum(b.DurationHours)+" 小时")
 		}
 	}
 }

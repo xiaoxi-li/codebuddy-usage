@@ -26,7 +26,7 @@
 - **明细卡**：账号头像与昵称、余量/总量/占比进度条、凭据有效期、套餐明细（全部有效套餐，按到期升序，默认显示 5 条并可上下滚动查看）、签到状态、喵喵旅行倒计时。
 - **自动签到**：每天自动领取签到积分，成功时托盘气泡提示。
 - **喵喵旅行**：自动领取旅行积分并派出下一趟，也支持手动「领积分」「去旅行」。
-- **登录态复用**：自动读取本机 CodeBuddy / VS Code 登录态（DPAPI + AES-GCM 解密），加密缓存到 `token.bin`，临近过期才重读；读取失败时可手动粘贴 Token 兜底。
+- **登录态复用**：统一自动读取本机 WorkBuddy、CodeBuddy CN 与 VS Code / CodeBuddy 登录态（DPAPI + AES-GCM 解密，WorkBuddy 字段信封自动解密），加密缓存到 `token.bin`，临近过期才重读；读取失败时自动降级，并支持手动粘贴 Token 兜底。
 - **右键菜单**：刷新 / 领积分 / 去旅行 / 设置 / 修复凭据 / 打开用量页 / 退出。
 - **开机自启**：可在设置中开启。
 
@@ -68,15 +68,19 @@ wails build
 
 ## 实现要点
 
-- **登录态**：读取 `%APPDATA%\<Product>\User\globalStorage\state.vscdb` 中 `ItemTable` 的 `Tencent-Cloud.coding-copilot.new.accessToken`，其 JSON `data` 数组为密文字节，需叠加 `-wal` 未回写页。
+- **统一鉴权来源**：按 `WorkBuddy → CodeBuddy CN → VS Code 宿主` 顺序读取，任一来源不可用或失败会自动继续尝试下一来源：
+  - WorkBuddy / CodeBuddy CN：自动扫描 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth`、`%USERPROFILE%\.workbuddy\auth` 等共享 auth 目录下的 `*.info` 文件（按文件名、`auth.domain` 识别来源，优先最近登录），兼容 WorkBuddy 的 `$wbEncrypted` 字段信封本地解密（自动适配 WorkBuddy 5.13+ 的 `versions\<版本>\WorkBuddy-app.exe` 布局）；同时兼容旧版 `%APPDATA%\WorkBuddy\User\globalStorage\state.vscdb`。
+  - VS Code 宿主：`%APPDATA%\<Product>\User\globalStorage\state.vscdb`（兼容 `Tencent-Cloud.coding-copilot.new.accessToken` 与 `planning-genie.new.accessTokencn`），含旧版 WorkBuddy 目录。
+- **登录态**：读取 `state.vscdb` 中 `ItemTable` 的密文值，其 JSON `data` 数组为密文字节，需叠加 `-wal` 未回写页。
 - **密钥**：从 `%APPDATA%\<Product>\Local State` 的 `os_crypt.encrypted_key` 去除 `DPAPI` 5 字节前缀，经 `CryptUnprotectData(CurrentUser)` 解出 32 字节 AES key。
 - **解密**：密文 `v10` + AES-256-GCM，nonce 为第 3~15 字节，tag 为末 16 字节；正则提取 `accessToken` / `nickname` / `avatarUrl`。
+- **缓存与刷新**：有效 Token 内存缓存 5 分钟并 DPAPI 加密持久化到 `token.bin`；到期前 24 小时内触发重新读取，头像临近过期时 12 小时内最多刷新一次。未找到凭据时仅短缓存 1 分钟，自动读取失败后 1 分钟再试，因此客户端完成登录后无需重启即可自动恢复。
+- **失效与降级**：401 才判定登录失效并重试一次，403 按业务结果处理；失效时清空缓存并重新自动读取，自动刷新失败但持久化缓存仍有效时继续使用缓存 Token；所有自动来源均失败时回退到手动 Token，无可用凭据则展示明确的错误提示且不影响程序主流程。
 - **接口**（Bearer Token 鉴权）：
   - 用量：`POST /billing/meter/get-user-resource`
   - 签到：`POST /billing/meter/checkin-status`、`/daily-checkin`（`code=10001` 视为已签到）
   - 喵喵旅行：`GET/POST /activity/growth/buddy/travel/{status,claim,depart,records}`
 - **编排**：先并行签到与喵喵领积分/派出，再拉用量；claim 按「一趟旅行一次」守卫，depart 一日一次；`status.reward_credit` 恒为 0，真实到账积分从 `records` 取。
-- **错误处理**：401 才判定登录失效并重试一次，403 按业务结果处理。
 
 ## 隐私说明
 

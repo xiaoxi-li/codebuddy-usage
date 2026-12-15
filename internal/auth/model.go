@@ -25,6 +25,7 @@ type AuthInfo struct {
 	ExpiresAt int64 // 毫秒时间戳，0 表示未知
 	Profile   Profile
 	Note      string
+	Source    string // 自动读取命中时的来源标识，如 WorkBuddy、CodeBuddy CN、Code
 }
 
 // CachedToken 是持久化缓存的内容。
@@ -32,6 +33,7 @@ type CachedToken struct {
 	Token     string  `json:"token"`
 	ExpiresAt int64   `json:"expiresAt"`
 	Profile   Profile `json:"profile"`
+	Source    string  `json:"source,omitempty"`
 }
 
 // CredentialError 是语义化凭据错误。
